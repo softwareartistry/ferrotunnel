@@ -28,6 +28,9 @@ const MAX_BATCH_SIZE: usize = 256;
 /// If we have fewer frames, flush immediately for lower latency
 const MIN_FRAMES_FOR_BATCHING: usize = 2;
 
+/// Data bytes per batch: bounds how long a control frame waits behind one write.
+const MAX_BATCH_DATA_BYTES: usize = 256 * 1024;
+
 /// Spawns a batched sender task that collects frames and flushes them together.
 /// Frames are drained in priority order (Critical → High → Normal → Low).
 ///
@@ -39,6 +42,26 @@ const MIN_FRAMES_FOR_BATCHING: usize = 2;
 /// - A single scheduler yield while batching balances latency vs throughput
 /// - Single frame: flush immediately (no wait)
 pub async fn run_batched_sender<W>(
+    frame_rx: AsyncReceiver<PrioritizedFrame>,
+    writer: W,
+    codec: TunnelCodec,
+) where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    run_batched_sender_with_control(None, frame_rx, writer, codec).await;
+}
+
+/// [`run_batched_sender`] with a control lane drained ahead of data.
+///
+/// Every batch takes all queued control frames first, then data up to
+/// [`MAX_BATCH_DATA_BYTES`], so a heartbeat waits behind at most one bounded
+/// write however full the data lane is. Exits when the data lane closes.
+///
+/// Only the data lane is awaited: kanal drops an item handed to a receive
+/// future that is then cancelled, so a `select!` over both lanes loses frames.
+/// Control senders wake this loop with a [`wake_marker`] on the data lane.
+pub async fn run_batched_sender_with_control<W>(
+    ctrl_rx: Option<AsyncReceiver<PrioritizedFrame>>,
     frame_rx: AsyncReceiver<PrioritizedFrame>,
     mut writer: W,
     mut codec: TunnelCodec,
@@ -52,31 +75,29 @@ pub async fn run_batched_sender<W>(
         frames.clear();
         encoded_segments.clear();
 
-        // Wait for first frame
-        if let Ok(pf) = frame_rx.recv().await {
-            frames.push(pf);
-        } else {
+        // Wait for the first data-lane item; control frames queued meanwhile go
+        // ahead of it (a stream's open must precede its data).
+        let Ok(first) = frame_rx.recv().await else {
             break;
+        };
+        let mut data_bytes = 0;
+        if let Some(ctrl) = &ctrl_rx {
+            drain_control(ctrl, &mut frames);
+        }
+        if !is_wake_marker(&first) {
+            data_bytes = frame_data_len(&first);
+            frames.push(first);
         }
 
-        // Try to collect more frames without blocking (non-blocking drain)
-        while frames.len() < MAX_BATCH_SIZE {
-            match frame_rx.try_recv() {
-                Ok(Some(pf)) => frames.push(pf),
-                Ok(None) | Err(_) => break,
-            }
-        }
-
-        // If we got multiple frames, yield once so in-flight producers can enqueue
-        // This improves throughput under load while keeping latency low
-        if frames.len() >= MIN_FRAMES_FOR_BATCHING && frames.len() < MAX_BATCH_SIZE {
+        // Non-blocking drain, then one yield so in-flight producers can enqueue:
+        // better throughput under load while keeping latency low.
+        drain_lanes(ctrl_rx.as_ref(), &frame_rx, &mut frames, &mut data_bytes);
+        if frames.len() >= MIN_FRAMES_FOR_BATCHING
+            && frames.len() < MAX_BATCH_SIZE
+            && data_bytes < MAX_BATCH_DATA_BYTES
+        {
             tokio::task::yield_now().await;
-            while frames.len() < MAX_BATCH_SIZE {
-                match frame_rx.try_recv() {
-                    Ok(Some(pf)) => frames.push(pf),
-                    Ok(None) | Err(_) => break,
-                }
-            }
+            drain_lanes(ctrl_rx.as_ref(), &frame_rx, &mut frames, &mut data_bytes);
         }
 
         // Send in priority order: Critical first, then High, Normal, Low
@@ -114,6 +135,60 @@ pub async fn run_batched_sender<W>(
             }
         }
     }
+}
+
+fn frame_data_len((_, frame): &PrioritizedFrame) -> usize {
+    match frame {
+        Frame::Data { data, .. } => data.len(),
+        _ => 0,
+    }
+}
+
+fn drain_control(ctrl: &AsyncReceiver<PrioritizedFrame>, frames: &mut Vec<PrioritizedFrame>) {
+    while let Ok(Some(pf)) = ctrl.try_recv() {
+        frames.push(pf);
+    }
+}
+
+/// Take every queued control frame, then data frames until a batch limit.
+fn drain_lanes(
+    ctrl_rx: Option<&AsyncReceiver<PrioritizedFrame>>,
+    frame_rx: &AsyncReceiver<PrioritizedFrame>,
+    frames: &mut Vec<PrioritizedFrame>,
+    data_bytes: &mut usize,
+) {
+    if let Some(ctrl) = ctrl_rx {
+        drain_control(ctrl, frames);
+    }
+    while frames.len() < MAX_BATCH_SIZE && *data_bytes < MAX_BATCH_DATA_BYTES {
+        match frame_rx.try_recv() {
+            Ok(Some(pf)) if is_wake_marker(&pf) => {}
+            Ok(Some(pf)) => {
+                *data_bytes += frame_data_len(&pf);
+                frames.push(pf);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
+/// Stream id 0 is never allocated (client ids are odd, server ids even from 2).
+const WAKE_STREAM_ID: u32 = 0;
+
+/// No-op data-lane item that wakes the sender for queued control frames.
+pub fn wake_marker() -> PrioritizedFrame {
+    (
+        ferrotunnel_protocol::frame::StreamPriority::Critical,
+        Frame::Data {
+            stream_id: WAKE_STREAM_ID,
+            data: Bytes::new(),
+            end_of_stream: false,
+        },
+    )
+}
+
+fn is_wake_marker((_, frame): &PrioritizedFrame) -> bool {
+    matches!(frame, Frame::Data { stream_id: WAKE_STREAM_ID, data, .. } if data.is_empty())
 }
 
 const FRAME_TYPE_DATA: u8 = 0x01;
@@ -372,5 +447,102 @@ mod tests {
                 other => panic!("lost {} of {N} frames ({other:?})", N - seen),
             }
         }
+    }
+
+    /// A heartbeat queued behind a full data lane goes out within the first
+    /// bounded batch, not after the whole backlog.
+    #[tokio::test]
+    async fn control_lane_overtakes_data_backlog() {
+        use futures::StreamExt;
+        use tokio_util::codec::FramedRead;
+
+        let (data_tx, data_rx) = bounded_async::<PrioritizedFrame>(1024);
+        let (ctrl_tx, ctrl_rx) = bounded_async::<PrioritizedFrame>(16);
+        for _ in 0..1000 {
+            let frame = Frame::Data {
+                stream_id: 1,
+                data: Bytes::from(vec![0u8; 16 * 1024]),
+                end_of_stream: false,
+            };
+            data_tx
+                .send(pf(StreamPriority::Normal, frame))
+                .await
+                .unwrap();
+        }
+        // The heartbeat arrives while the first batch is written.
+        let (client, server) = duplex(64 * 1024);
+        tokio::spawn(run_batched_sender_with_control(
+            Some(ctrl_rx),
+            data_rx,
+            server,
+            TunnelCodec::new(),
+        ));
+        let mut framed = FramedRead::new(client, TunnelCodec::new());
+        framed.next().await.unwrap().unwrap();
+        ctrl_tx
+            .send(pf(
+                StreamPriority::Critical,
+                Frame::Heartbeat { timestamp: 7 },
+            ))
+            .await
+            .unwrap();
+        let _ = data_tx.try_send(wake_marker());
+
+        let mut data_before = 0;
+        loop {
+            match framed.next().await.unwrap().unwrap() {
+                Frame::Heartbeat { timestamp: 7 } => break,
+                _ => data_before += 1,
+            }
+        }
+        // One batch is at most MAX_BATCH_DATA_BYTES of 16 KiB frames.
+        assert!(
+            data_before <= 2 * MAX_BATCH_DATA_BYTES / (16 * 1024),
+            "heartbeat waited behind {data_before} data frames"
+        );
+    }
+
+    /// An idle data lane: a control frame alone is sent once its marker wakes the loop.
+    #[tokio::test]
+    async fn wake_marker_sends_control_on_idle_lane_and_is_not_encoded() {
+        use futures::StreamExt;
+        use tokio_util::codec::FramedRead;
+
+        let (data_tx, data_rx) = bounded_async::<PrioritizedFrame>(16);
+        let (ctrl_tx, ctrl_rx) = bounded_async::<PrioritizedFrame>(16);
+        let (client, server) = duplex(64 * 1024);
+        tokio::spawn(run_batched_sender_with_control(
+            Some(ctrl_rx),
+            data_rx,
+            server,
+            TunnelCodec::new(),
+        ));
+        ctrl_tx
+            .send(pf(
+                StreamPriority::Critical,
+                Frame::Heartbeat { timestamp: 9 },
+            ))
+            .await
+            .unwrap();
+        data_tx.send(wake_marker()).await.unwrap();
+        data_tx
+            .send(pf(
+                StreamPriority::Normal,
+                Frame::Heartbeat { timestamp: 10 },
+            ))
+            .await
+            .unwrap();
+        let mut framed = FramedRead::new(client, TunnelCodec::new());
+        let first = timeout(Duration::from_secs(1), framed.next())
+            .await
+            .unwrap();
+        assert!(matches!(first, Some(Ok(Frame::Heartbeat { timestamp: 9 }))));
+        let second = timeout(Duration::from_secs(1), framed.next())
+            .await
+            .unwrap();
+        assert!(matches!(
+            second,
+            Some(Ok(Frame::Heartbeat { timestamp: 10 }))
+        ));
     }
 }

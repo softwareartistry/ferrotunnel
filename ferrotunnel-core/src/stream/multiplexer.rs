@@ -22,19 +22,23 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::warn;
 
-/// Maximum time to keep retrying a send to the wire channel (`frame_tx`)
-/// before treating the peer as unreachable and failing the send.
+/// Longest a control frame (heartbeat, ack, open) may wait for the wire.
 ///
-/// The `frame_tx` channel is drained by the batched sender. If that task exits
-/// (teardown) or stalls (network partition with a full channel), an unbounded
-/// wait would prevent the read loop from observing EOF and hang the session.
-/// Sends retry `try_send_option` with a short backoff — polling only while the
-/// channel is full — and fail once this deadline passes, so teardown completes
-/// promptly and a delivered frame is never reported as timed out. The trade
-/// for that accuracy: blocked senders poll on 1–10 ms timers instead of
-/// parking in the channel's waitlist, so wakeup order among them is not
-/// preserved under sustained backpressure. See #136.
-const FRAME_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Control frames have their own lane that the batched sender drains first, so
+/// a wait this long means the socket itself is stuck, not that data is queued.
+/// Data writes have no deadline: they wait in FIFO order until the wire takes
+/// them or the session closes the channel (see [`Multiplexer::close_wire`],
+/// #136). A full data queue is backpressure, never an error.
+const CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Control-lane capacity per session (heartbeats, acks, opens, errors).
+pub const CONTROL_LANE_CAPACITY: usize = 256;
+
+/// A data write that waited longer than this for the wire is logged.
+const SLOW_WRITE_LOG: Duration = Duration::from_secs(1);
+
+/// Per-stream minimum gap between slow-write log lines.
+const SLOW_WRITE_LOG_EVERY: Duration = Duration::from_secs(30);
 
 /// Pool for reusing read buffers in `VirtualStream`
 pub type ReadBufferPool = ObjectPool<Vec<u8>>;
@@ -66,8 +70,13 @@ pub struct Multiplexer {
     last_sender: Arc<Mutex<Option<CachedSender>>>,
     /// Set by `close_all_streams`; a stream opened after it fails instead of hanging.
     closed: Arc<AtomicBool>,
+    /// Wakes [`Multiplexer::closed`] waiters when `closed` is set.
+    close_notify: Arc<tokio::sync::Notify>,
     next_stream_id: Arc<AtomicU32>,
+    /// Data lane: `Data` and `CloseStream`, in write order.
     frame_tx: AsyncSender<PrioritizedFrame>,
+    /// Control lane, drained before data. `None` sends control on `frame_tx`.
+    ctrl_tx: Option<AsyncSender<PrioritizedFrame>>,
     new_stream_tx: AsyncSender<VirtualStream>,
     buffer_pool: ReadBufferPool,
     rate_limiter: Option<crate::rate_limit::SessionRateLimiter>,
@@ -78,35 +87,23 @@ pub struct Multiplexer {
     next_ping: Arc<AtomicU64>,
 }
 
-/// Send a prioritized frame to the wire channel with a bounded deadline.
-///
-/// Returns a `BrokenPipe` error if the receiver has been dropped and a
-/// `TimedOut` error if the channel stays full past [`FRAME_SEND_TIMEOUT`].
-/// Either way the caller fails fast instead of hanging on teardown (#136).
-async fn send_prioritized_frame(
-    frame_tx: &AsyncSender<PrioritizedFrame>,
-    frame: PrioritizedFrame,
-) -> Result<()> {
-    let mut item = Some(frame);
-    let deadline = tokio::time::Instant::now() + FRAME_SEND_TIMEOUT;
-    let mut backoff = Duration::from_millis(1);
-    loop {
-        match frame_tx.try_send_option(&mut item) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out sending frame to wire channel",
-                    )
-                    .into());
-                }
-                tokio::time::sleep(backoff.min(deadline.duration_since(now))).await;
-                backoff = (backoff * 2).min(Duration::from_millis(10));
-            }
-            Err(e) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()).into()),
-        }
+/// Queue a data-lane frame. Waits in FIFO order (kanal's waiter list) while
+/// the lane is full; fails only once the channel is closed or its receiver gone.
+async fn send_data(tx: &AsyncSender<PrioritizedFrame>, frame: PrioritizedFrame) -> io::Result<()> {
+    tx.send(frame)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))
+}
+
+/// Queue a control-lane frame, failing after [`CONTROL_SEND_TIMEOUT`].
+async fn send_control(tx: &AsyncSender<PrioritizedFrame>, frame: PrioritizedFrame) -> Result<()> {
+    match tokio::time::timeout(CONTROL_SEND_TIMEOUT, send_data(tx, frame)).await {
+        Ok(result) => result.map_err(Into::into),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out sending control frame to wire channel",
+        )
+        .into()),
     }
 }
 
@@ -123,8 +120,10 @@ impl Multiplexer {
                 stream_priorities: Arc::new(DashMap::new()),
                 last_sender: Arc::new(Mutex::new(None)),
                 closed: Arc::new(AtomicBool::new(false)),
+                close_notify: Arc::new(tokio::sync::Notify::new()),
                 next_stream_id: Arc::new(AtomicU32::new(initial_stream_id)),
                 frame_tx,
+                ctrl_tx: None,
                 new_stream_tx,
                 buffer_pool: ReadBufferPool::with_default_capacity(),
                 rate_limiter: None,
@@ -134,6 +133,55 @@ impl Multiplexer {
             },
             new_stream_rx,
         )
+    }
+
+    /// Send control frames on `ctrl_tx`, which the batched sender drains before
+    /// data, so heartbeats and stream opens never queue behind bulk data.
+    #[must_use]
+    pub fn with_control_lane(mut self, ctrl_tx: AsyncSender<PrioritizedFrame>) -> Self {
+        self.ctrl_tx = Some(ctrl_tx);
+        self
+    }
+
+    /// Close both wire lanes: queued frames are dropped and every blocked or
+    /// later send fails, so writers waiting on a dead session wake up (#136)
+    /// and the batched sender exits, releasing the socket.
+    pub fn close_wire(&self) {
+        let _ = self.frame_tx.close();
+        if let Some(ctrl) = &self.ctrl_tx {
+            let _ = ctrl.close();
+        }
+    }
+
+    /// Whether [`Self::close_all_streams`] has run (session ended or replaced).
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once [`Self::close_all_streams`] has run.
+    pub async fn closed(&self) {
+        // Registered before the check, so a close in between still wakes it.
+        let notified = self.close_notify.notified();
+        if self.is_closed() {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Queue a control frame, then wake the batched sender: it awaits only the
+    /// data lane (see `run_batched_sender_with_control`). A full data lane needs
+    /// no wake: the sender is busy and takes control frames every batch.
+    async fn send_ctrl(&self, frame: PrioritizedFrame) -> Result<()> {
+        match &self.ctrl_tx {
+            Some(ctrl) => {
+                send_control(ctrl, frame).await?;
+                let _ = self
+                    .frame_tx
+                    .try_send(crate::transport::batched_sender::wake_marker());
+                Ok(())
+            }
+            None => send_control(&self.frame_tx, frame).await,
+        }
     }
 
     /// Apply `limiter` to the stream-open rate for streams opened through
@@ -190,11 +238,20 @@ impl Multiplexer {
 
     /// Send a frame directly to the wire (priority derived from frame type and stream).
     ///
-    /// Bounded by a fixed `FRAME_SEND_TIMEOUT` so a full or torn-down `frame_tx`
-    /// channel fails fast instead of blocking the caller forever (issue #136).
+    /// `Data` and `CloseStream` go on the data lane so a close never overtakes
+    /// the stream's data; they wait until the wire takes them or the session
+    /// closes. Everything else goes on the control lane, bounded by
+    /// [`CONTROL_SEND_TIMEOUT`].
     pub async fn send_frame(&self, frame: Frame) -> Result<()> {
         let priority = Self::priority_for_frame(&frame, &self.stream_priorities);
-        send_prioritized_frame(&self.frame_tx, (priority, frame)).await
+        match frame {
+            Frame::Data { .. } | Frame::CloseStream { .. } => {
+                send_data(&self.frame_tx, (priority, frame))
+                    .await
+                    .map_err(Into::into)
+            }
+            frame => self.send_ctrl((priority, frame)).await,
+        }
     }
 
     /// Process an incoming frame from the wire
@@ -266,7 +323,17 @@ impl Multiplexer {
                 if let Some(tx) = tx {
                     // Use async send - dropping data breaks protocols (HTTP, etc.)
                     // P1.2: Larger channel (128) reduces chance of blocking
-                    if tx.send(Ok(frame)).await.is_err() {
+                    let started = std::time::Instant::now();
+                    let failed = tx.send(Ok(frame)).await.is_err();
+                    let waited = started.elapsed();
+                    if waited >= SLOW_WRITE_LOG {
+                        warn!(
+                            stream_id,
+                            waited_ms = waited.as_millis() as u64,
+                            "Delivery into a full stream buffer blocked the session read loop"
+                        );
+                    }
+                    if failed {
                         self.streams.remove(&stream_id);
                     }
                 }
@@ -295,6 +362,7 @@ impl Multiplexer {
     /// not EOF, so a cut close-delimited response can't pass as complete.
     pub fn close_all_streams(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.close_notify.notify_waiters();
         if let Ok(mut guard) = self.last_sender.lock() {
             *guard = None;
         }
@@ -360,19 +428,18 @@ impl Multiplexer {
         }
 
         self.stream_priorities.insert(stream_id, priority);
-        send_prioritized_frame(
-            &self.frame_tx,
-            (
+        // Control lane: drained before data, so the open always precedes this
+        // stream's data on the wire and isn't stuck behind other streams' data.
+        self.send_ctrl((
+            priority,
+            Frame::OpenStream(Box::new(OpenStreamFrame {
+                stream_id,
+                protocol,
+                headers,
+                body_hint: None,
                 priority,
-                Frame::OpenStream(Box::new(OpenStreamFrame {
-                    stream_id,
-                    protocol,
-                    headers,
-                    body_hint: None,
-                    priority,
-                })),
-            ),
-        )
+            })),
+        ))
         .await?;
 
         let read_buffer = self.buffer_pool.try_acquire().unwrap_or_default();
@@ -417,39 +484,18 @@ type RecvFuture = Pin<
     Box<dyn std::future::Future<Output = std::result::Result<Result<Frame>, ReceiveError>> + Send>,
 >;
 
-/// Boxed future type for sending frames.
+/// Boxed future for a data-lane send: its result and how long it waited.
 ///
-/// Resolves to an `io::Result` because the send is bounded by
-/// [`FRAME_SEND_TIMEOUT`]: a full or closed `frame_tx` surfaces as an error
-/// rather than blocking the writer forever (issue #136).
-type SendFuture = Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>>;
+/// No deadline: a full lane is backpressure. The future fails only when the
+/// session closes the channel ([`Multiplexer::close_wire`], #136).
+type SendFuture = Pin<Box<dyn std::future::Future<Output = (io::Result<()>, Duration)> + Send>>;
 
-/// Build the bounded send future stored in `pending_send`.
-///
-/// `poll_write` / `poll_shutdown` cannot `.await`, so the deadline is baked
-/// into the future itself; a timeout or closed channel resolves to an error.
-fn bounded_send_future(tx: AsyncSender<PrioritizedFrame>, frame: PrioritizedFrame) -> SendFuture {
+/// Build the send future stored in `pending_send` (`poll_write` can't `.await`).
+fn data_send_future(tx: AsyncSender<PrioritizedFrame>, frame: PrioritizedFrame) -> SendFuture {
     Box::pin(async move {
-        let mut item = Some(frame);
-        let deadline = tokio::time::Instant::now() + FRAME_SEND_TIMEOUT;
-        let mut backoff = Duration::from_millis(1);
-        loop {
-            match tx.try_send_option(&mut item) {
-                Ok(true) => return Ok(()),
-                Ok(false) => {
-                    let now = tokio::time::Instant::now();
-                    if now >= deadline {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "timed out sending frame to wire channel",
-                        ));
-                    }
-                    tokio::time::sleep(backoff.min(deadline.duration_since(now))).await;
-                    backoff = (backoff * 2).min(Duration::from_millis(10));
-                }
-                Err(e) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, e.to_string())),
-            }
-        }
+        let started = std::time::Instant::now();
+        let result = send_data(&tx, frame).await;
+        (result, started.elapsed())
     })
 }
 
@@ -489,6 +535,8 @@ pub struct VirtualStream {
     close_sent: bool,
     /// `pending_send` holds our close, not a data write.
     closing: bool,
+    /// Last slow-write log line, to keep a saturated link from flooding logs.
+    slow_write_logged: Option<std::time::Instant>,
 }
 
 impl std::fmt::Debug for VirtualStream {
@@ -527,7 +575,27 @@ impl VirtualStream {
             peer_closed: false,
             close_sent: false,
             closing: false,
+            slow_write_logged: None,
         }
+    }
+
+    fn note_write_wait(&mut self, waited: Duration) {
+        if waited < SLOW_WRITE_LOG {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .slow_write_logged
+            .is_some_and(|at| now.duration_since(at) < SLOW_WRITE_LOG_EVERY)
+        {
+            return;
+        }
+        self.slow_write_logged = Some(now);
+        warn!(
+            stream_id = self.stream_id,
+            waited_ms = waited.as_millis() as u64,
+            "Tunnel write waited for the wire (link saturated?)"
+        );
     }
 
     pub fn id(&self) -> u32 {
@@ -565,7 +633,7 @@ impl Drop for VirtualStream {
                 if let (Some(frame), Ok(handle)) = (item, tokio::runtime::Handle::try_current()) {
                     let tx = self.tx.clone();
                     handle.spawn(async move {
-                        let _ = send_prioritized_frame(&tx, frame).await;
+                        let _ = send_data(&tx, frame).await;
                     });
                 }
             }
@@ -677,11 +745,12 @@ impl AsyncWrite for VirtualStream {
         // If we have a pending send, poll it first
         if let Some(fut) = self.pending_send.as_mut() {
             match fut.as_mut().poll(cx) {
-                Poll::Ready(result) => {
+                Poll::Ready((result, waited)) => {
                     // P3.1: Use stored length instead of cloning frame
                     let bytes_written = self.pending_send_len;
                     self.pending_send = None;
                     self.pending_send_len = 0;
+                    self.note_write_wait(waited);
                     return Poll::Ready(result.map(|()| bytes_written));
                 }
                 Poll::Pending => return Poll::Pending,
@@ -706,7 +775,7 @@ impl AsyncWrite for VirtualStream {
         let tx = self.tx.clone();
         // P3.1: Store length instead of frame, move frame into future
         self.pending_send_len = chunk_size;
-        self.pending_send = Some(bounded_send_future(tx, (priority, frame)));
+        self.pending_send = Some(data_send_future(tx, (priority, frame)));
 
         // Poll the new future (we set it in the block above)
         let fut = match self.pending_send.as_mut() {
@@ -714,9 +783,10 @@ impl AsyncWrite for VirtualStream {
             None => return Poll::Pending,
         };
         match fut.as_mut().poll(cx) {
-            Poll::Ready(result) => {
+            Poll::Ready((result, waited)) => {
                 self.pending_send = None;
                 self.pending_send_len = 0;
+                self.note_write_wait(waited);
                 Poll::Ready(result.map(|()| chunk_size))
             }
             Poll::Pending => Poll::Pending,
@@ -735,7 +805,7 @@ impl AsyncWrite for VirtualStream {
         // If we have a pending send, poll it first
         if let Some(fut) = self.pending_send.as_mut() {
             match fut.as_mut().poll(cx) {
-                Poll::Ready(result) => {
+                Poll::Ready((result, _waited)) => {
                     self.pending_send = None;
                     self.pending_send_len = 0;
                     // A close that had to wait is now sent: don't send another.
@@ -756,7 +826,7 @@ impl AsyncWrite for VirtualStream {
         let priority = self.priority;
 
         let tx = self.tx.clone();
-        self.pending_send = Some(bounded_send_future(tx, (priority, frame)));
+        self.pending_send = Some(data_send_future(tx, (priority, frame)));
         self.closing = true;
 
         let fut = match self.pending_send.as_mut() {
@@ -764,7 +834,7 @@ impl AsyncWrite for VirtualStream {
             None => return Poll::Pending,
         };
         match fut.as_mut().poll(cx) {
-            Poll::Ready(result) => {
+            Poll::Ready((result, _waited)) => {
                 self.pending_send = None;
                 self.close_sent = result.is_ok();
                 Poll::Ready(result)
@@ -819,7 +889,7 @@ mod tests {
         );
     }
 
-    /// Issue #136: a send must time out (not hang) when the channel stays full
+    /// A control send must time out (not hang) when the channel stays full
     /// because the batched sender stopped draining (e.g. network partition).
     ///
     /// `start_paused` lets tokio auto-advance virtual time to the send timeout,
@@ -842,28 +912,86 @@ mod tests {
         );
     }
 
-    /// Issue #136: `VirtualStream::poll_write` must not block forever when the
-    /// wire channel is full; the bounded send surfaces an error instead.
+    /// A full data lane is backpressure: the write waits (well past the old 5 s
+    /// deadline) and completes once the wire drains.
     #[tokio::test(start_paused = true)]
-    async fn virtual_stream_write_times_out_when_channel_full() {
+    async fn virtual_stream_write_waits_for_a_full_lane() {
+        use tokio::io::AsyncWriteExt;
+
+        let (tx, rx) = bounded_async::<PrioritizedFrame>(1);
+        let (mux, _streams) = Multiplexer::new(tx, true);
+        // `open_stream` consumes the only channel slot with its OpenStream frame.
+        let mut stream = mux.open_stream(Protocol::HTTP).await.unwrap();
+
+        let write = tokio::spawn(async move { stream.write(b"hello").await });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!write.is_finished(), "a full lane must not fail the write");
+
+        assert!(matches!(rx.recv().await, Ok((_, Frame::OpenStream(_)))));
+        assert_eq!(write.await.unwrap().unwrap(), 5);
+        assert!(matches!(rx.recv().await, Ok((_, Frame::Data { .. }))));
+    }
+
+    /// Issue #136: closing the wire wakes a writer blocked on a full lane.
+    #[tokio::test]
+    async fn close_wire_fails_a_blocked_write() {
         use tokio::io::AsyncWriteExt;
 
         let (tx, _rx) = bounded_async::<PrioritizedFrame>(1);
         let (mux, _streams) = Multiplexer::new(tx, true);
+        let mut stream = mux.open_stream(Protocol::HTTP).await.unwrap();
 
-        // `open_stream` consumes the only channel slot with its OpenStream frame.
-        let mut stream = mux
-            .open_stream(Protocol::HTTP)
+        let write = tokio::spawn(async move { stream.write(b"hello").await });
+        tokio::task::yield_now().await;
+        mux.close_wire();
+        let result = timeout(Duration::from_secs(5), write)
             .await
-            .expect("open_stream uses the only slot");
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err(), "a closed wire must fail the blocked write");
+    }
 
-        // Channel is now full and never drained: the write must fail fast.
-        let result = stream.write(b"hello").await;
+    /// Blocked writers get the lane in arrival order, so no stream starves.
+    #[tokio::test]
+    async fn blocked_writers_are_served_in_arrival_order() {
+        use tokio::io::AsyncWriteExt;
 
-        assert!(
-            result.is_err(),
-            "write to a full frame_tx must time out rather than hang"
-        );
+        let (tx, rx) = bounded_async::<PrioritizedFrame>(1);
+        let (mux, _streams) = Multiplexer::new(tx, true);
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            streams.push(mux.open_stream(Protocol::HTTP).await.unwrap());
+            rx.recv().await.unwrap(); // the OpenStream
+        }
+        // Fill the lane, then queue one write per stream, in order.
+        mux.send_frame(Frame::Data {
+            stream_id: 0,
+            data: Bytes::new(),
+            end_of_stream: false,
+        })
+        .await
+        .unwrap();
+        let mut writes = Vec::new();
+        for mut s in streams {
+            writes.push(tokio::spawn(async move {
+                s.write_all(b"x").await.unwrap();
+                s
+            }));
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+        }
+        rx.recv().await.unwrap(); // the filler
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            if let Ok((_, Frame::Data { stream_id, .. })) = rx.recv().await {
+                order.push(stream_id);
+            }
+        }
+        assert_eq!(order, vec![1, 3, 5, 7]);
+        for w in writes {
+            let _ = w.await;
+        }
     }
 
     /// Issue #129: a slow virtual-stream handler must not block a fast one.
@@ -961,13 +1089,22 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (mux, mut stream, wire) = stream_with_wire().await;
         // Fill the wire so the close has to wait.
+        let mut fillers = 0;
         while let Ok(true) = mux
             .frame_tx
             .try_send((StreamPriority::default(), Frame::Heartbeat { timestamp: 0 }))
-        {}
+        {
+            fillers += 1;
+        }
         let mut shutdown = Box::pin(stream.shutdown());
         assert!(futures::poll!(&mut shutdown).is_pending());
-        while let Ok(Some(_)) = wire.try_recv() {}
+        // Drain only the fillers: the waiting close is handed into the queue in order.
+        for _ in 0..fillers {
+            assert!(matches!(
+                wire.try_recv(),
+                Ok(Some((_, Frame::Heartbeat { .. })))
+            ));
+        }
         shutdown.await.unwrap();
         drop(stream);
         assert!(matches!(sent_closes(&wire)[..], [CloseReason::Normal]));

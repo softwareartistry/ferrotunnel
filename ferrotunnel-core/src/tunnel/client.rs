@@ -1,6 +1,6 @@
 use crate::auth::validate_token_format;
-use crate::stream::{Multiplexer, PrioritizedFrame, VirtualStream};
-use crate::transport::batched_sender::run_batched_sender;
+use crate::stream::{Multiplexer, PrioritizedFrame, VirtualStream, CONTROL_LANE_CAPACITY};
+use crate::transport::batched_sender::run_batched_sender_with_control;
 use crate::transport::{self, TransportConfig};
 use crate::tunnel::common::{clamp_u128_to_u64, read_initial_handshake_frame};
 use ferrotunnel_common::{LimitsConfig, Result, TunnelError};
@@ -182,7 +182,13 @@ impl TunnelClient {
 
         let (multiplexer, mut split_stream) = Self::setup_multiplexer(framed, stream_handler);
 
-        Self::run_session_loop(multiplexer, &mut split_stream).await
+        let wire = multiplexer.clone();
+        let result = Self::run_session_loop(multiplexer, &mut split_stream).await;
+        // Fail this session's streams and stop the sender, so the socket closes
+        // now and the server sees EOF before our reconnect arrives.
+        wire.close_all_streams();
+        wire.close_wire();
+        result
     }
 }
 
@@ -483,9 +489,16 @@ impl TunnelClient {
         }
 
         let (frame_tx, frame_rx) = bounded_async::<PrioritizedFrame>(1024);
-        tokio::spawn(run_batched_sender(frame_rx, write_half, parts.codec));
+        let (ctrl_tx, ctrl_rx) = bounded_async::<PrioritizedFrame>(CONTROL_LANE_CAPACITY);
+        tokio::spawn(run_batched_sender_with_control(
+            Some(ctrl_rx),
+            frame_rx,
+            write_half,
+            parts.codec,
+        ));
 
         let (multiplexer, new_stream_rx) = Multiplexer::new(frame_tx, true);
+        let multiplexer = multiplexer.with_control_lane(ctrl_tx);
         spawn_stream_dispatch_loop(new_stream_rx, stream_handler);
 
         (multiplexer, split_stream)

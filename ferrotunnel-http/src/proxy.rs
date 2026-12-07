@@ -42,7 +42,7 @@ impl From<std::convert::Infallible> for ProxyError {
     }
 }
 
-use tracing::error;
+use tracing::{error, warn};
 
 type BoxBody = http_body_util::combinators::BoxBody<Bytes, ProxyError>;
 
@@ -316,13 +316,17 @@ impl<L> HttpProxy<L> {
             .clone()
             .layer(LocalProxyService::with_pool(self.pool.clone()));
         let hyper_service = TowerToHyperService::new(service);
+        let stream_id = stream.id();
         let io = TokioIo::new(stream);
 
         tokio::spawn(async move {
-            let _ = http1::Builder::new()
+            if let Err(e) = http1::Builder::new()
                 .serve_connection(io, hyper_service)
                 .with_upgrades()
-                .await;
+                .await
+            {
+                warn!(stream_id, "Tunnel HTTP stream ended with an error: {e}");
+            }
         });
     }
 
@@ -347,12 +351,17 @@ impl<L> HttpProxy<L> {
             .clone()
             .layer(LocalProxyService::with_pool_h2(self.grpc_pool()));
         let hyper_service = TowerToHyperService::new(service);
+        let stream_id = stream.id();
         let io = TokioIo::new(stream);
 
         tokio::spawn(async move {
-            let _ = http2::Builder::new(TokioExecutor::new())
+            // Its in-flight requests were cancelled: the local server logs a gone client.
+            if let Err(e) = http2::Builder::new(TokioExecutor::new())
                 .serve_connection(io, hyper_service)
-                .await;
+                .await
+            {
+                warn!(stream_id, "Tunnel gRPC stream ended with an error: {e}");
+            }
         });
     }
 }
