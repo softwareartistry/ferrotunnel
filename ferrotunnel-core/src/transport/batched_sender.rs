@@ -15,9 +15,11 @@ use ferrotunnel_protocol::Frame;
 use kanal::AsyncReceiver;
 use std::io;
 use std::io::IoSlice;
+use std::sync::Arc;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio_util::codec::Encoder;
 use tracing::warn;
 
@@ -51,17 +53,47 @@ pub async fn run_batched_sender<W>(
     run_batched_sender_with_control(None, frame_rx, writer, codec).await;
 }
 
+/// Control lane of a session's wire: its receiver and the wake shared with
+/// producers (see [`WireWake`]).
+pub struct ControlLane {
+    pub rx: AsyncReceiver<PrioritizedFrame>,
+    pub wake: Arc<Notify>,
+}
+
+/// Producer side of the sender's wake. Every queued frame (either lane) calls
+/// [`WireWake::wake`]; the last clone's drop wakes it too, so the sender sees
+/// that every producer is gone, flushes what is queued and exits.
+#[derive(Debug)]
+pub struct WireWake(Arc<Notify>);
+
+impl WireWake {
+    pub fn new(notify: Arc<Notify>) -> Self {
+        Self(notify)
+    }
+
+    pub fn wake(&self) {
+        self.0.notify_one();
+    }
+}
+
+impl Drop for WireWake {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 /// [`run_batched_sender`] with a control lane drained ahead of data.
 ///
 /// Every batch takes all queued control frames first, then data up to
 /// [`MAX_BATCH_DATA_BYTES`], so a heartbeat waits behind at most one bounded
-/// write however full the data lane is. Exits when the data lane closes.
+/// write however full the data lane is. Exits once the data lane is closed or
+/// has no producers left and is empty.
 ///
-/// Only the data lane is awaited: kanal drops an item handed to a receive
-/// future that is then cancelled, so a `select!` over both lanes loses frames.
-/// Control senders wake this loop with a [`wake_marker`] on the data lane.
+/// The loop parks only on the [`WireWake`] and drains both lanes with
+/// `try_recv`: kanal drops an item handed to a receive future that is then
+/// cancelled, so a `select!` over two kanal receives loses frames.
 pub async fn run_batched_sender_with_control<W>(
-    ctrl_rx: Option<AsyncReceiver<PrioritizedFrame>>,
+    ctrl: Option<ControlLane>,
     frame_rx: AsyncReceiver<PrioritizedFrame>,
     mut writer: W,
     mut codec: TunnelCodec,
@@ -75,16 +107,27 @@ pub async fn run_batched_sender_with_control<W>(
     loop {
         frames.clear();
         encoded_segments.clear();
-
-        // Wait for the first data-lane item; control frames queued meanwhile go
-        // ahead of it (a stream's open must precede its data).
-        let Ok(first) = frame_rx.recv().await else {
-            break;
-        };
         let mut data_bytes = 0;
-        if !is_wake_marker(&first) {
-            data_bytes = frame_data_len(&first);
-            data.push(first);
+
+        match &ctrl {
+            None => {
+                let Ok(first) = frame_rx.recv().await else {
+                    break;
+                };
+                data_bytes = frame_data_len(&first);
+                data.push(first);
+            }
+            Some(lane) => loop {
+                let closed = drain_data(&frame_rx, &mut data, &mut data_bytes);
+                drain_control(&lane.rx, &mut frames);
+                if !data.is_empty() || !frames.is_empty() {
+                    break;
+                }
+                if closed {
+                    return;
+                }
+                lane.wake.notified().await;
+            },
         }
 
         // Non-blocking drain, then one yield so in-flight producers can enqueue:
@@ -101,8 +144,8 @@ pub async fn run_batched_sender_with_control<W>(
         // Control last, sent first: a stream's open is queued before its data,
         // so draining control after data puts every taken frame's open in this
         // batch, ahead of it.
-        if let Some(ctrl) = &ctrl_rx {
-            drain_control(ctrl, &mut frames);
+        if let Some(lane) = &ctrl {
+            drain_control(&lane.rx, &mut frames);
         }
         frames.append(&mut data);
 
@@ -156,41 +199,24 @@ fn drain_control(ctrl: &AsyncReceiver<PrioritizedFrame>, frames: &mut Vec<Priori
     }
 }
 
-/// Take queued data-lane frames until a batch limit, skipping wake markers.
+/// Take queued data-lane frames until a batch limit. Returns whether the lane
+/// is closed or has no producers left (and is empty).
 fn drain_data(
     frame_rx: &AsyncReceiver<PrioritizedFrame>,
     frames: &mut Vec<PrioritizedFrame>,
     data_bytes: &mut usize,
-) {
+) -> bool {
     while frames.len() < MAX_BATCH_SIZE && *data_bytes < MAX_BATCH_DATA_BYTES {
         match frame_rx.try_recv() {
-            Ok(Some(pf)) if is_wake_marker(&pf) => {}
             Ok(Some(pf)) => {
                 *data_bytes += frame_data_len(&pf);
                 frames.push(pf);
             }
-            Ok(None) | Err(_) => break,
+            Ok(None) => return false,
+            Err(_) => return true,
         }
     }
-}
-
-/// Stream id 0 is never allocated (client ids are odd, server ids even from 2).
-const WAKE_STREAM_ID: u32 = 0;
-
-/// No-op data-lane item that wakes the sender for queued control frames.
-pub fn wake_marker() -> PrioritizedFrame {
-    (
-        ferrotunnel_protocol::frame::StreamPriority::Critical,
-        Frame::Data {
-            stream_id: WAKE_STREAM_ID,
-            data: Bytes::new(),
-            end_of_stream: false,
-        },
-    )
-}
-
-fn is_wake_marker((_, frame): &PrioritizedFrame) -> bool {
-    matches!(frame, Frame::Data { stream_id: WAKE_STREAM_ID, data, .. } if data.is_empty())
+    false
 }
 
 const FRAME_TYPE_DATA: u8 = 0x01;
@@ -473,12 +499,19 @@ mod tests {
         }
         // The heartbeat arrives while the first batch is written.
         let (client, server) = duplex(64 * 1024);
+        let notify = Arc::new(Notify::new());
+        let wake = WireWake::new(notify.clone());
+        let lane = ControlLane {
+            rx: ctrl_rx,
+            wake: notify,
+        };
         tokio::spawn(run_batched_sender_with_control(
-            Some(ctrl_rx),
+            Some(lane),
             data_rx,
             server,
             TunnelCodec::new(),
         ));
+        wake.wake();
         let mut framed = FramedRead::new(client, TunnelCodec::new());
         framed.next().await.unwrap().unwrap();
         ctrl_tx
@@ -488,7 +521,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let _ = data_tx.try_send(wake_marker());
+        wake.wake();
 
         let mut data_before = 0;
         loop {
@@ -504,21 +537,31 @@ mod tests {
         );
     }
 
-    /// An idle data lane: a control frame alone is sent once its marker wakes the loop.
+    /// An idle wire: a lone control frame goes out once its producer wakes the
+    /// loop, and dropping the last producer lets the sender flush and exit.
     #[tokio::test]
-    async fn wake_marker_sends_control_on_idle_lane_and_is_not_encoded() {
+    async fn wake_sends_control_on_idle_wire_and_last_drop_exits() {
         use futures::StreamExt;
         use tokio_util::codec::FramedRead;
 
         let (data_tx, data_rx) = bounded_async::<PrioritizedFrame>(16);
         let (ctrl_tx, ctrl_rx) = bounded_async::<PrioritizedFrame>(16);
         let (client, server) = duplex(64 * 1024);
-        tokio::spawn(run_batched_sender_with_control(
-            Some(ctrl_rx),
+        let notify = Arc::new(Notify::new());
+        let wake = Arc::new(WireWake::new(notify.clone()));
+        let lane = ControlLane {
+            rx: ctrl_rx,
+            wake: notify,
+        };
+        let sender = tokio::spawn(run_batched_sender_with_control(
+            Some(lane),
             data_rx,
             server,
             TunnelCodec::new(),
         ));
+        let mut framed = FramedRead::new(client, TunnelCodec::new());
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
         ctrl_tx
             .send(pf(
                 StreamPriority::Critical,
@@ -526,7 +569,13 @@ mod tests {
             ))
             .await
             .unwrap();
-        data_tx.send(wake_marker()).await.unwrap();
+        wake.wake();
+        let first = timeout(Duration::from_secs(1), framed.next())
+            .await
+            .unwrap();
+        assert!(matches!(first, Some(Ok(Frame::Heartbeat { timestamp: 9 }))));
+
+        // Queue one more, then every producer goes away: it is still sent.
         data_tx
             .send(pf(
                 StreamPriority::Normal,
@@ -534,11 +583,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let mut framed = FramedRead::new(client, TunnelCodec::new());
-        let first = timeout(Duration::from_secs(1), framed.next())
-            .await
-            .unwrap();
-        assert!(matches!(first, Some(Ok(Frame::Heartbeat { timestamp: 9 }))));
+        drop((data_tx, ctrl_tx, wake));
         let second = timeout(Duration::from_secs(1), framed.next())
             .await
             .unwrap();
@@ -546,6 +591,10 @@ mod tests {
             second,
             Some(Ok(Frame::Heartbeat { timestamp: 10 }))
         ));
+        timeout(Duration::from_secs(1), sender)
+            .await
+            .expect("sender exits once its producers are gone")
+            .unwrap();
     }
 
     /// Data taken in a batch never goes out ahead of its stream's open, even
@@ -583,12 +632,18 @@ mod tests {
                 .unwrap();
         }
         let (client, server) = duplex(64 * 1024);
+        let lane = ControlLane {
+            rx: ctrl_rx,
+            wake: Arc::new(Notify::new()),
+        };
+        let wake = WireWake::new(lane.wake.clone());
         tokio::spawn(run_batched_sender_with_control(
-            Some(ctrl_rx),
+            Some(lane),
             data_rx,
             server,
             TunnelCodec::new(),
         ));
+        wake.wake();
         let mut framed = FramedRead::new(client, TunnelCodec::new());
         let mut opened = std::collections::HashSet::new();
         for _ in 0..6 {

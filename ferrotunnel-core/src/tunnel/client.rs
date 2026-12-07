@@ -1,6 +1,6 @@
 use crate::auth::validate_token_format;
 use crate::stream::{Multiplexer, PrioritizedFrame, VirtualStream, CONTROL_LANE_CAPACITY};
-use crate::transport::batched_sender::run_batched_sender_with_control;
+use crate::transport::batched_sender::{run_batched_sender_with_control, ControlLane};
 use crate::transport::{self, TransportConfig};
 use crate::tunnel::common::{clamp_u128_to_u64, read_initial_handshake_frame};
 use ferrotunnel_common::{LimitsConfig, Result, TunnelError};
@@ -490,15 +490,20 @@ impl TunnelClient {
 
         let (frame_tx, frame_rx) = bounded_async::<PrioritizedFrame>(1024);
         let (ctrl_tx, ctrl_rx) = bounded_async::<PrioritizedFrame>(CONTROL_LANE_CAPACITY);
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let lane = ControlLane {
+            rx: ctrl_rx,
+            wake: wake.clone(),
+        };
         tokio::spawn(run_batched_sender_with_control(
-            Some(ctrl_rx),
+            Some(lane),
             frame_rx,
             write_half,
             parts.codec,
         ));
 
         let (multiplexer, new_stream_rx) = Multiplexer::new(frame_tx, true);
-        let multiplexer = multiplexer.with_control_lane(ctrl_tx);
+        let multiplexer = multiplexer.with_control_lane(ctrl_tx, wake);
         spawn_stream_dispatch_loop(new_stream_rx, stream_handler);
 
         (multiplexer, split_stream)
@@ -511,31 +516,63 @@ impl TunnelClient {
             TunnelCodec,
         >,
     ) -> Result<()> {
+        // Heartbeats run on their own task: a read loop blocked delivering into a
+        // full stream buffer must not stop them, or the server ends the session.
+        let (beat_failed, mut heartbeat_failed) = tokio::sync::oneshot::channel();
+        let heartbeat = tokio::spawn(Self::send_heartbeats(multiplexer.clone(), beat_failed));
+        let result = Self::read_frames(multiplexer, split_stream, &mut heartbeat_failed).await;
+        heartbeat.abort();
+        result
+    }
+
+    async fn send_heartbeats(
+        multiplexer: Multiplexer,
+        failed: tokio::sync::oneshot::Sender<TunnelError>,
+    ) {
         let mut heartbeat_interval = interval(Duration::from_secs(30));
+        loop {
+            heartbeat_interval.tick().await;
+            let ts = clamp_u128_to_u64(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+            );
+            if let Err(e) = multiplexer
+                .send_frame(Frame::Heartbeat { timestamp: ts })
+                .await
+            {
+                error!("Failed to send heartbeat: {}", e);
+                let _ = failed.send(e);
+                return;
+            }
+        }
+    }
+
+    async fn read_frames(
+        multiplexer: Multiplexer,
+        split_stream: &mut tokio_util::codec::FramedRead<
+            tokio::io::ReadHalf<transport::BoxedStream>,
+            TunnelCodec,
+        >,
+        heartbeat_failed: &mut tokio::sync::oneshot::Receiver<TunnelError>,
+    ) -> Result<()> {
+        let mut silence_check = interval(Duration::from_secs(30));
         let mut last_frame = tokio::time::Instant::now();
 
         loop {
             #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
             let decode_start = Instant::now();
             tokio::select! {
-                _ = heartbeat_interval.tick() => {
+                _ = silence_check.tick() => {
                     // A half-open connection never errors or closes, so without this
                     // the agent would never reconnect.
                     if last_frame.elapsed() >= SERVER_SILENCE_TIMEOUT {
                         error!("No frames from server within {:?}; reconnecting", SERVER_SILENCE_TIMEOUT);
                         return Err(TunnelError::Timeout("server silent past timeout".into()));
                     }
-                    let ts = clamp_u128_to_u64(
-                        std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis()
-                    );
-                    if let Err(e) = multiplexer.send_frame(Frame::Heartbeat { timestamp: ts }).await {
-                        error!("Failed to send heartbeat: {}", e);
-                        return Err(e);
-                    }
                 }
+                Ok(e) = &mut *heartbeat_failed => return Err(e),
                 result = split_stream.next() => {
                     if matches!(result, Some(Ok(_))) {
                         last_frame = tokio::time::Instant::now();
@@ -616,7 +653,15 @@ mod tests {
         for _ in 0..10 {
             let (agent_side, server_side) = tokio::io::duplex(16 << 20);
             let (frame_tx, frame_rx) = bounded_async::<PrioritizedFrame>(64);
-            tokio::spawn(async move { while frame_rx.recv().await.is_ok() {} });
+            let beats = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let counted = beats.clone();
+            tokio::spawn(async move {
+                while let Ok((_, frame)) = frame_rx.recv().await {
+                    if matches!(frame, Frame::Heartbeat { .. }) {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
             let (multiplexer, new_streams) = Multiplexer::new(frame_tx, true);
             let stream: transport::BoxedStream = Box::pin(agent_side);
             let (read_half, _write_half) = tokio::io::split(stream);
@@ -661,8 +706,14 @@ mod tests {
                     }
                 }
             });
-            // Hold the loop busy past the silence timeout, then drain.
-            tokio::time::sleep(SERVER_SILENCE_TIMEOUT + Duration::from_secs(10)).await;
+            // Hold the loop busy (under the stuck-reader reset), then drain.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let before = beats.load(std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            assert!(
+                beats.load(std::sync::atomic::Ordering::Relaxed) > before,
+                "heartbeats must go out while delivery blocks the read loop"
+            );
             let mut buf = vec![0u8; 2000];
             local.read_exact(&mut buf).await.unwrap();
             tokio::time::sleep(Duration::from_secs(60)).await;
