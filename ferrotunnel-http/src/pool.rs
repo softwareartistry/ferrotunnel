@@ -13,6 +13,9 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tracing::debug;
 
+/// Receive window of the shared upstream HTTP/2 connection: the h2 maximum.
+const H2_CONNECTION_WINDOW: u32 = (1 << 31) - 1;
+
 /// Connection pool configuration
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
@@ -192,7 +195,13 @@ impl ConnectionPool {
         ferrotunnel_core::transport::socket_tuning::configure_socket_silent(&stream);
         let io = TokioIo::new(stream);
 
-        let (sender, conn) = http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
+        // Every tunnel stream shares this connection, so its window must not be
+        // the binding limit: with hyper's 5 MB default, a few streams whose
+        // readers pause (2 MB stream window each) starve every other stream.
+        // Each stream stays bounded by its own stream window.
+        let (sender, conn) = http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .initial_connection_window_size(H2_CONNECTION_WINDOW)
+            .handshake(io)
             .await
             .map_err(|e| ConnectionPoolError::Handshake(e.to_string()))?;
 
