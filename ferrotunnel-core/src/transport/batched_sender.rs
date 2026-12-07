@@ -69,6 +69,7 @@ pub async fn run_batched_sender_with_control<W>(
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut frames = Vec::with_capacity(MAX_BATCH_SIZE);
+    let mut data = Vec::with_capacity(MAX_BATCH_SIZE);
     let mut encoded_segments = Vec::with_capacity(MAX_BATCH_SIZE * 2);
 
     loop {
@@ -81,24 +82,29 @@ pub async fn run_batched_sender_with_control<W>(
             break;
         };
         let mut data_bytes = 0;
-        if let Some(ctrl) = &ctrl_rx {
-            drain_control(ctrl, &mut frames);
-        }
         if !is_wake_marker(&first) {
             data_bytes = frame_data_len(&first);
-            frames.push(first);
+            data.push(first);
         }
 
         // Non-blocking drain, then one yield so in-flight producers can enqueue:
         // better throughput under load while keeping latency low.
-        drain_lanes(ctrl_rx.as_ref(), &frame_rx, &mut frames, &mut data_bytes);
-        if frames.len() >= MIN_FRAMES_FOR_BATCHING
-            && frames.len() < MAX_BATCH_SIZE
+        drain_data(&frame_rx, &mut data, &mut data_bytes);
+        if data.len() >= MIN_FRAMES_FOR_BATCHING
+            && data.len() < MAX_BATCH_SIZE
             && data_bytes < MAX_BATCH_DATA_BYTES
         {
             tokio::task::yield_now().await;
-            drain_lanes(ctrl_rx.as_ref(), &frame_rx, &mut frames, &mut data_bytes);
+            drain_data(&frame_rx, &mut data, &mut data_bytes);
         }
+
+        // Control last, sent first: a stream's open is queued before its data,
+        // so draining control after data puts every taken frame's open in this
+        // batch, ahead of it.
+        if let Some(ctrl) = &ctrl_rx {
+            drain_control(ctrl, &mut frames);
+        }
+        frames.append(&mut data);
 
         // Send in priority order: Critical first, then High, Normal, Low
         frames.sort_by_key(|(p, _)| p.drain_order());
@@ -150,16 +156,12 @@ fn drain_control(ctrl: &AsyncReceiver<PrioritizedFrame>, frames: &mut Vec<Priori
     }
 }
 
-/// Take every queued control frame, then data frames until a batch limit.
-fn drain_lanes(
-    ctrl_rx: Option<&AsyncReceiver<PrioritizedFrame>>,
+/// Take queued data-lane frames until a batch limit, skipping wake markers.
+fn drain_data(
     frame_rx: &AsyncReceiver<PrioritizedFrame>,
     frames: &mut Vec<PrioritizedFrame>,
     data_bytes: &mut usize,
 ) {
-    if let Some(ctrl) = ctrl_rx {
-        drain_control(ctrl, frames);
-    }
     while frames.len() < MAX_BATCH_SIZE && *data_bytes < MAX_BATCH_DATA_BYTES {
         match frame_rx.try_recv() {
             Ok(Some(pf)) if is_wake_marker(&pf) => {}
@@ -544,5 +546,66 @@ mod tests {
             second,
             Some(Ok(Frame::Heartbeat { timestamp: 10 }))
         ));
+    }
+
+    /// Data taken in a batch never goes out ahead of its stream's open, even
+    /// when both were queued after the batch started (open on control, data on
+    /// the data lane).
+    #[tokio::test]
+    async fn open_queued_with_its_data_is_sent_first() {
+        use ferrotunnel_protocol::frame::{OpenStreamFrame, Protocol};
+        use futures::StreamExt;
+        use tokio_util::codec::FramedRead;
+
+        let (data_tx, data_rx) = bounded_async::<PrioritizedFrame>(64);
+        let (ctrl_tx, ctrl_rx) = bounded_async::<PrioritizedFrame>(64);
+        // Queue order as a producer does it: open (control), then its data.
+        for id in [1u32, 3, 5] {
+            let open = Frame::OpenStream(Box::new(OpenStreamFrame {
+                stream_id: id,
+                protocol: Protocol::GRPC,
+                headers: vec![],
+                body_hint: None,
+                priority: StreamPriority::Normal,
+            }));
+            ctrl_tx
+                .send(pf(StreamPriority::Normal, open))
+                .await
+                .unwrap();
+            let data = Frame::Data {
+                stream_id: id,
+                data: Bytes::from_static(b"x"),
+                end_of_stream: false,
+            };
+            data_tx
+                .send(pf(StreamPriority::Normal, data))
+                .await
+                .unwrap();
+        }
+        let (client, server) = duplex(64 * 1024);
+        tokio::spawn(run_batched_sender_with_control(
+            Some(ctrl_rx),
+            data_rx,
+            server,
+            TunnelCodec::new(),
+        ));
+        let mut framed = FramedRead::new(client, TunnelCodec::new());
+        let mut opened = std::collections::HashSet::new();
+        for _ in 0..6 {
+            match timeout(Duration::from_secs(1), framed.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            {
+                Frame::OpenStream(o) => {
+                    opened.insert(o.stream_id);
+                }
+                Frame::Data { stream_id, .. } => {
+                    assert!(opened.contains(&stream_id), "data before open");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 }
