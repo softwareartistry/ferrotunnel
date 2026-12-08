@@ -470,6 +470,8 @@ impl Multiplexer {
         let (tx, wake) = (self.frame_tx.clone(), self.wake.clone());
         tokio::spawn(async move {
             let _ = send_data(&tx, (priority, close), wake.as_deref()).await;
+            // Sender before wake: the wake's drop must see the lane's last sender gone.
+            drop(tx);
         });
     }
 
@@ -759,6 +761,8 @@ impl Drop for VirtualStream {
                         let (tx, wake) = (self.tx.clone(), self.wake.clone());
                         handle.spawn(async move {
                             let _ = send_data(&tx, frame, wake.as_deref()).await;
+                            // Sender before wake (see reset_stream).
+                            drop(tx);
                         });
                     }
                 }

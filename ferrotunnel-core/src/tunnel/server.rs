@@ -413,22 +413,27 @@ impl TunnelServer {
                 }
 
                 info!("Session established: {}", session_id);
-                multiplexer
+                let acked = multiplexer
                     .send_frame(Frame::HandshakeAck {
                         status: HandshakeStatus::Success,
                         session_id,
                         version: negotiated_version,
                         server_capabilities: vec!["basic".to_string()],
                     })
-                    .await?;
+                    .await;
 
                 // Enter message loop
-                // Every exit, not just a clean EOF: a session whose read loop has
-                // ended can't serve requests, so stop routing to it and fail its streams.
+                // Every exit, not just a clean EOF (a failed ack included): a session
+                // whose read loop has ended can't serve requests, so stop routing to
+                // it and fail its streams.
                 let streams = multiplexer.clone();
                 let store = sessions.clone();
-                let result =
-                    Self::process_messages(stream, session_id, sessions, multiplexer).await;
+                let result = match acked {
+                    Ok(()) => {
+                        Self::process_messages(stream, session_id, sessions, multiplexer).await
+                    }
+                    Err(e) => Err(e),
+                };
                 store.remove(&session_id);
                 streams.close_all_streams();
                 streams.close_wire();
