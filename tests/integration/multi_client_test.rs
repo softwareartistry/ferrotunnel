@@ -102,49 +102,55 @@ async fn test_client_reconnect() {
     let _ = server.shutdown().await;
 }
 
-/// An agent that reconnects while the server still holds its old session
-/// takes the tunnel over at once instead of being refused (TunnelIdTaken),
-/// and the old session is closed so its socket is released.
+/// A second agent can't take a live tunnel id (TunnelIdTaken, as before), but
+/// the same agent instance reconnecting while the server still holds its old
+/// session takes it over at once, and the old session is closed.
 #[tokio::test]
-async fn reconnect_with_same_tunnel_id_takes_over() {
+async fn only_the_same_agent_takes_over_a_live_tunnel_id() {
+    use ferrotunnel_core::TunnelClient;
+
     let config = TestConfig::default();
-    let _echo = start_echo_server(config.local_service_addr).await;
     let mut server = start_test_server(&config).await;
-
-    let build = || {
-        Client::builder()
-            .server_addr(config.server_addr.to_string())
-            .token(config.token)
-            .local_addr(config.local_service_addr.to_string())
-            .tunnel_id("site-1")
-            .auto_reconnect(false)
-            .startup_timeout(Some(Duration::from_secs(5)))
-            .build()
-            .expect("build client")
+    let agent = |instance: &str| {
+        let mut client =
+            TunnelClient::new(config.server_addr.to_string(), config.token.to_string())
+                .with_tunnel_id("site-1")
+                .with_instance_id(instance);
+        let (up_tx, up_rx) = tokio::sync::oneshot::channel();
+        let run = tokio::spawn(async move {
+            client
+                .connect_and_run_with_callback(
+                    |_| async {},
+                    move |_| {
+                        let _ = up_tx.send(());
+                    },
+                )
+                .await
+        });
+        (run, up_rx)
     };
-    let mut old = build();
-    old.start().await.expect("first agent connects");
+    let wait = Duration::from_secs(5);
 
-    let mut new = build();
-    new.start()
+    let (old, old_up) = agent("a");
+    tokio::time::timeout(wait, old_up).await.unwrap().unwrap();
+
+    let (other, _) = agent("b");
+    let refused = tokio::time::timeout(wait, other).await.unwrap().unwrap();
+    assert!(refused.is_err(), "another agent must not take a live id");
+    assert!(!old.is_finished(), "the owner keeps its session");
+
+    let (new, new_up) = agent("a");
+    tokio::time::timeout(wait, new_up)
         .await
-        .expect("same tunnel id and token must take over, not be refused");
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while old.is_running() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(!old.is_running(), "the replaced agent's session must end");
-
-    let response = super::make_client()
-        .get(format!("http://{}/", config.http_addr))
-        .header("Host", "site-1")
-        .send()
+        .unwrap()
+        .expect("the same agent reconnecting takes over");
+    tokio::time::timeout(wait, old)
         .await
-        .expect("request through the new session");
-    assert_eq!(response.status(), 200);
-    assert!(new.is_running());
+        .expect("the replaced session must end")
+        .unwrap()
+        .ok();
+    assert!(!new.is_finished());
 
-    let _ = new.shutdown().await;
+    new.abort();
     let _ = server.shutdown().await;
 }

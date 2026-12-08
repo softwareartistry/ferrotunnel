@@ -342,6 +342,41 @@ async fn soak_backpressure() {
             out.clone(),
         )));
     }
+    // A fresh request every 5 s: how long its first body byte waits behind the
+    // saturated tunnel.
+    let probe_end = t0 + Duration::from_secs(secs.saturating_sub(5));
+    let probe = tokio::spawn(async move {
+        let mut firsts = Vec::new();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        while Instant::now() < probe_end {
+            let started = Instant::now();
+            let first = async {
+                let tcp = TcpStream::connect(http_addr).await.ok()?;
+                let (mut sender, conn) =
+                    hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+                        .await
+                        .ok()?;
+                tokio::spawn(conn);
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/arrow.flight.protocol.FlightService/DoGet")
+                    .header("content-type", "application/grpc")
+                    .header("te", "trailers")
+                    .header("host", "repro")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap();
+                let mut body = sender.send_request(req).await.ok()?.into_body();
+                body.frame().await?.ok()?;
+                Some(started.elapsed().as_secs_f64())
+            };
+            match tokio::time::timeout(Duration::from_secs(60), first).await {
+                Ok(Some(t)) => firsts.push(t),
+                _ => firsts.push(f64::INFINITY),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        firsts
+    });
     let mut last = 0u64;
     while Instant::now() < end {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -361,6 +396,8 @@ async fn soak_backpressure() {
     for t in tasks {
         let _ = t.await;
     }
+    let mut firsts = probe.await.unwrap();
+    firsts.sort_by(f64::total_cmp);
     let o = std::mem::take(&mut *out.lock().unwrap());
     let gone: Vec<f64> = GONE_TIMES
         .lock()
@@ -408,6 +445,14 @@ async fn soak_backpressure() {
         gaps[gaps.len() * 9 / 10],
         gaps[gaps.len() - 1]
     );
+    if !firsts.is_empty() {
+        println!(
+            "new request, first byte (s): n {} median {:.2} max {:.2} (inf = none within 60 s)",
+            firsts.len(),
+            firsts[firsts.len() / 2],
+            firsts[firsts.len() - 1]
+        );
+    }
     let hwm = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|st| {

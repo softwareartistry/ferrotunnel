@@ -118,11 +118,14 @@ impl Client {
                 }
             });
             let mut shutdown_rx = shutdown_rx;
+            // One per Client, kept across its reconnects (see with_instance_id).
+            let instance_id = Uuid::new_v4().simple().to_string();
 
             loop {
                 let mut client = TunnelClient::new(server_addr.clone(), token.clone())
                     .with_transport(transport_config.clone())
-                    .with_limits(limits.clone());
+                    .with_limits(limits.clone())
+                    .with_instance_id(instance_id.clone());
                 if let Some(ref id) = tunnel_id {
                     client = client.with_tunnel_id(id.clone());
                 }

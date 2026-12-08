@@ -597,56 +597,67 @@ mod tests {
             .unwrap();
     }
 
-    /// Data taken in a batch never goes out ahead of its stream's open, even
-    /// when both were queued after the batch started (open on control, data on
-    /// the data lane).
+    /// Data taken in a batch never goes out ahead of its stream's open, also
+    /// when both are queued while the batch is being collected (during the
+    /// sender's yield). Spawn order makes the interleaving deterministic on the
+    /// current-thread runtime: the sender drains and yields, then the producer runs.
     #[tokio::test]
-    async fn open_queued_with_its_data_is_sent_first() {
+    async fn open_queued_during_a_batch_is_sent_before_its_data() {
         use ferrotunnel_protocol::frame::{OpenStreamFrame, Protocol};
         use futures::StreamExt;
         use tokio_util::codec::FramedRead;
 
+        let open = |stream_id| {
+            pf(
+                StreamPriority::Normal,
+                Frame::OpenStream(Box::new(OpenStreamFrame {
+                    stream_id,
+                    protocol: Protocol::GRPC,
+                    headers: vec![],
+                    body_hint: None,
+                    priority: StreamPriority::Normal,
+                })),
+            )
+        };
+        let data = |stream_id| {
+            pf(
+                StreamPriority::Normal,
+                Frame::Data {
+                    stream_id,
+                    data: Bytes::from_static(b"x"),
+                    end_of_stream: false,
+                },
+            )
+        };
         let (data_tx, data_rx) = bounded_async::<PrioritizedFrame>(64);
         let (ctrl_tx, ctrl_rx) = bounded_async::<PrioritizedFrame>(64);
-        // Queue order as a producer does it: open (control), then its data.
-        for id in [1u32, 3, 5] {
-            let open = Frame::OpenStream(Box::new(OpenStreamFrame {
-                stream_id: id,
-                protocol: Protocol::GRPC,
-                headers: vec![],
-                body_hint: None,
-                priority: StreamPriority::Normal,
-            }));
-            ctrl_tx
-                .send(pf(StreamPriority::Normal, open))
-                .await
-                .unwrap();
-            let data = Frame::Data {
-                stream_id: id,
-                data: Bytes::from_static(b"x"),
-                end_of_stream: false,
-            };
-            data_tx
-                .send(pf(StreamPriority::Normal, data))
-                .await
-                .unwrap();
-        }
+        // Enough data that the sender yields to collect more.
+        ctrl_tx.send(open(1)).await.unwrap();
+        data_tx.send(data(1)).await.unwrap();
+        data_tx.send(data(1)).await.unwrap();
+
         let (client, server) = duplex(64 * 1024);
         let lane = ControlLane {
             rx: ctrl_rx,
             wake: Arc::new(Notify::new()),
         };
         let wake = WireWake::new(lane.wake.clone());
+        wake.wake();
         tokio::spawn(run_batched_sender_with_control(
             Some(lane),
             data_rx,
             server,
             TunnelCodec::new(),
         ));
-        wake.wake();
+        tokio::spawn(async move {
+            ctrl_tx.try_send(open(3)).unwrap();
+            data_tx.try_send(data(3)).unwrap();
+            wake.wake();
+        });
+
         let mut framed = FramedRead::new(client, TunnelCodec::new());
         let mut opened = std::collections::HashSet::new();
-        for _ in 0..6 {
+        for _ in 0..5 {
             match timeout(Duration::from_secs(1), framed.next())
                 .await
                 .unwrap()

@@ -65,9 +65,24 @@ impl Session {
     }
 }
 
-/// Whether `new` may take over `old`'s tunnel id: same token, or `old` already gone.
+/// Handshake capability naming the agent process: `instance:<id>`.
+pub const INSTANCE_CAPABILITY: &str = "instance:";
+
+fn instance(session: &Session) -> Option<&str> {
+    session
+        .capabilities
+        .iter()
+        .find_map(|c| c.strip_prefix(INSTANCE_CAPABILITY))
+}
+
+/// Whether `new` may take over `old`'s tunnel id: `old` is already gone, or `new`
+/// is the same agent instance reconnecting with the same token. The token is
+/// server-wide, so it alone can't tell a reconnect from a second agent.
 fn same_owner(old: Option<&Session>, new: &Session) -> bool {
-    old.is_none_or(|old| crate::auth::constant_time_eq(old.token.as_bytes(), new.token.as_bytes()))
+    old.is_none_or(|old| {
+        crate::auth::constant_time_eq(old.token.as_bytes(), new.token.as_bytes())
+            && instance(old).is_some_and(|id| instance(new) == Some(id))
+    })
 }
 
 /// Error type for session store operations
@@ -121,10 +136,10 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Add a session, taking over its `tunnel_id` from an existing session that
-    /// presented the same token (the agent reconnecting before the server saw
-    /// its old connection end). Returns the displaced session so the caller can
-    /// close it. A different token keeps the id: [`SessionStoreError::TunnelIdAlreadyExists`].
+    /// Add a session, taking over its `tunnel_id` from an existing session of the
+    /// same agent instance (the agent reconnecting before the server saw its old
+    /// connection end). Returns the displaced session so the caller can close it.
+    /// Any other agent is refused: [`SessionStoreError::TunnelIdAlreadyExists`].
     pub fn add_or_take_over(&self, session: Session) -> Result<Option<Session>, SessionStoreError> {
         let session_id = session.id;
         let old = match self.tunnel_index.entry(session.tunnel_id.clone()) {
@@ -620,23 +635,35 @@ mod tests {
 
     fn take_over_cases(backend: &SessionStoreBackend) {
         let addr = "127.0.0.1:1234".parse().unwrap();
-        let session =
-            |id, token: &str| Session::new(id, "t".into(), addr, token.into(), vec![], None);
-        let (old, new, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let session = |id, token: &str, inst: Option<&str>| {
+            let caps = inst
+                .map(|i| format!("{INSTANCE_CAPABILITY}{i}"))
+                .into_iter()
+                .collect();
+            Session::new(id, "t".into(), addr, token.into(), caps, None)
+        };
+        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+        let refused = |s| {
+            matches!(
+                backend.add_or_take_over(s),
+                Err(SessionStoreError::TunnelIdAlreadyExists(_))
+            )
+        };
 
         assert!(backend
-            .add_or_take_over(session(old, "tok"))
+            .add_or_take_over(session(old, "tok", Some("a")))
             .unwrap()
             .is_none());
-        // Same token: the reconnect takes the id and gets the old session back.
-        let displaced = backend.add_or_take_over(session(new, "tok")).unwrap();
+        // Another agent (other or no instance, or other token): refused.
+        assert!(refused(session(Uuid::new_v4(), "tok", Some("b"))));
+        assert!(refused(session(Uuid::new_v4(), "tok", None)));
+        assert!(refused(session(Uuid::new_v4(), "nope", Some("a"))));
+        // The same agent reconnecting takes the id and gets the old session back.
+        let displaced = backend
+            .add_or_take_over(session(new, "tok", Some("a")))
+            .unwrap();
         assert_eq!(displaced.map(|s| s.id), Some(old));
         assert_eq!(backend.get_by_tunnel_id("t").map(|s| s.id), Some(new));
-        // Different token: refused, the owner keeps it.
-        assert!(matches!(
-            backend.add_or_take_over(session(other, "nope")),
-            Err(SessionStoreError::TunnelIdAlreadyExists(_))
-        ));
         // The old session's late cleanup must not unroute the new one.
         assert!(backend.remove(&old).is_none());
         assert_eq!(backend.get_by_tunnel_id("t").map(|s| s.id), Some(new));
@@ -644,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_with_same_token_takes_over_tunnel_id() {
+    fn only_the_same_agent_takes_over_a_live_tunnel_id() {
         take_over_cases(&SessionStoreBackend::Default(SessionStore::new()));
         take_over_cases(&SessionStoreBackend::Sharded(
             ShardedSessionStore::with_shards(4),

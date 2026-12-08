@@ -7,7 +7,9 @@ pub mod quic_multiplexer;
 #[cfg(feature = "quic")]
 pub mod rate_limited;
 
-pub use multiplexer::{Multiplexer, PrioritizedFrame, VirtualStream, CONTROL_LANE_CAPACITY};
+pub use multiplexer::{
+    Multiplexer, PrioritizedFrame, VirtualStream, CONTROL_LANE_CAPACITY, DATA_LANE_CAPACITY,
+};
 pub use pool::{ByteBufferPool, ObjectPool, Poolable, PooledObject};
 #[cfg(feature = "quic")]
 pub use quic_multiplexer::{QuicMultiplexer, QuicVirtualStream};

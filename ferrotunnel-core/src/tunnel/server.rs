@@ -1,7 +1,9 @@
 use crate::auth::{constant_time_eq, validate_token_format};
 use crate::rate_limit::SessionRateLimiter;
 use crate::resource_limits::{ServerResourceLimits, SessionPermit};
-use crate::stream::{AnyMultiplexer, Multiplexer, PrioritizedFrame, CONTROL_LANE_CAPACITY};
+use crate::stream::{
+    AnyMultiplexer, Multiplexer, PrioritizedFrame, CONTROL_LANE_CAPACITY, DATA_LANE_CAPACITY,
+};
 use crate::transport::batched_sender::{run_batched_sender_with_control, ControlLane};
 use crate::transport::{self, BoxedStream, TransportConfig};
 use crate::tunnel::accept_backoff::{is_transient_accept_error, AcceptBackoff};
@@ -331,7 +333,7 @@ impl TunnelServer {
                     stream.read_buffer_mut().extend_from_slice(&parts.read_buf);
                 }
 
-                let (frame_tx, frame_rx) = bounded_async::<PrioritizedFrame>(1024);
+                let (frame_tx, frame_rx) = bounded_async::<PrioritizedFrame>(DATA_LANE_CAPACITY);
                 let (ctrl_tx, ctrl_rx) = bounded_async::<PrioritizedFrame>(CONTROL_LANE_CAPACITY);
 
                 // Spawn batched sender task for vectored I/O performance
@@ -340,7 +342,7 @@ impl TunnelServer {
                     rx: ctrl_rx,
                     wake: wake.clone(),
                 };
-                tokio::spawn(run_batched_sender_with_control(
+                let sender = tokio::spawn(run_batched_sender_with_control(
                     Some(lane),
                     frame_rx,
                     write_half,
@@ -348,7 +350,8 @@ impl TunnelServer {
                 ));
 
                 let (multiplexer, new_stream_rx) = Multiplexer::new(frame_tx, false);
-                let multiplexer = multiplexer.with_control_lane(ctrl_tx, wake);
+                let multiplexer =
+                    multiplexer.with_control_lane(ctrl_tx, wake, sender.abort_handle());
 
                 // Log unexpected streams from client (for now)
                 tokio::spawn(async move {

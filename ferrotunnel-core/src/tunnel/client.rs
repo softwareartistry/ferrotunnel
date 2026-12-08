@@ -1,5 +1,7 @@
 use crate::auth::validate_token_format;
-use crate::stream::{Multiplexer, PrioritizedFrame, VirtualStream, CONTROL_LANE_CAPACITY};
+use crate::stream::{
+    Multiplexer, PrioritizedFrame, VirtualStream, CONTROL_LANE_CAPACITY, DATA_LANE_CAPACITY,
+};
 use crate::transport::batched_sender::{run_batched_sender_with_control, ControlLane};
 use crate::transport::{self, TransportConfig};
 use crate::tunnel::common::{clamp_u128_to_u64, read_initial_handshake_frame};
@@ -36,7 +38,23 @@ pub struct TunnelClient {
     transport_config: TransportConfig,
     handshake_timeout: Duration,
     limits_config: LimitsConfig,
+    instance_id: String,
 }
+
+/// Ends a session's streams and wire when the session future ends or is dropped.
+struct CloseOnDrop(Multiplexer);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close_all_streams();
+        self.0.close_wire();
+    }
+}
+
+/// Names this agent process to the server, so its reconnect may take over its
+/// own stale session but never another agent's live one.
+static PROCESS_INSTANCE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| Uuid::new_v4().simple().to_string());
 
 impl TunnelClient {
     pub fn new(server_addr: String, auth_token: String) -> Self {
@@ -48,7 +66,16 @@ impl TunnelClient {
             transport_config: TransportConfig::default(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             limits_config: LimitsConfig::default(),
+            instance_id: PROCESS_INSTANCE.clone(),
         }
+    }
+
+    /// Agent instance id sent at handshake (default: one per process). Keep it
+    /// across reconnects of one agent; give each agent its own.
+    #[must_use]
+    pub fn with_instance_id(mut self, id: impl Into<String>) -> Self {
+        self.instance_id = id.into();
+        self
     }
 
     #[must_use]
@@ -182,13 +209,11 @@ impl TunnelClient {
 
         let (multiplexer, mut split_stream) = Self::setup_multiplexer(framed, stream_handler);
 
-        let wire = multiplexer.clone();
-        let result = Self::run_session_loop(multiplexer, &mut split_stream).await;
-        // Fail this session's streams and stop the sender, so the socket closes
-        // now and the server sees EOF before our reconnect arrives.
-        wire.close_all_streams();
-        wire.close_wire();
-        result
+        // Fail this session's streams and stop the sender on every exit, also
+        // when this future is dropped (shutdown), so the socket closes now and
+        // the server sees EOF before our reconnect arrives.
+        let _wire = CloseOnDrop(multiplexer.clone());
+        Self::run_session_loop(multiplexer, &mut split_stream).await
     }
 }
 
@@ -429,6 +454,11 @@ impl TunnelClient {
                     "basic".to_string(),
                     "tcp".to_string(),
                     crate::stream::probe::PROBE_CAPABILITY.to_string(),
+                    format!(
+                        "{}{}",
+                        crate::tunnel::session::INSTANCE_CAPABILITY,
+                        client.instance_id
+                    ),
                 ],
             })))
             .await?;
@@ -488,14 +518,14 @@ impl TunnelClient {
                 .extend_from_slice(&parts.read_buf);
         }
 
-        let (frame_tx, frame_rx) = bounded_async::<PrioritizedFrame>(1024);
+        let (frame_tx, frame_rx) = bounded_async::<PrioritizedFrame>(DATA_LANE_CAPACITY);
         let (ctrl_tx, ctrl_rx) = bounded_async::<PrioritizedFrame>(CONTROL_LANE_CAPACITY);
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
         let lane = ControlLane {
             rx: ctrl_rx,
             wake: wake.clone(),
         };
-        tokio::spawn(run_batched_sender_with_control(
+        let sender = tokio::spawn(run_batched_sender_with_control(
             Some(lane),
             frame_rx,
             write_half,
@@ -503,7 +533,7 @@ impl TunnelClient {
         ));
 
         let (multiplexer, new_stream_rx) = Multiplexer::new(frame_tx, true);
-        let multiplexer = multiplexer.with_control_lane(ctrl_tx, wake);
+        let multiplexer = multiplexer.with_control_lane(ctrl_tx, wake, sender.abort_handle());
         spawn_stream_dispatch_loop(new_stream_rx, stream_handler);
 
         (multiplexer, split_stream)
@@ -518,11 +548,11 @@ impl TunnelClient {
     ) -> Result<()> {
         // Heartbeats run on their own task: a read loop blocked delivering into a
         // full stream buffer must not stop them, or the server ends the session.
+        // A JoinSet aborts the task when dropped, also if this future is.
         let (beat_failed, mut heartbeat_failed) = tokio::sync::oneshot::channel();
-        let heartbeat = tokio::spawn(Self::send_heartbeats(multiplexer.clone(), beat_failed));
-        let result = Self::read_frames(multiplexer, split_stream, &mut heartbeat_failed).await;
-        heartbeat.abort();
-        result
+        let mut heartbeat = tokio::task::JoinSet::new();
+        heartbeat.spawn(Self::send_heartbeats(multiplexer.clone(), beat_failed));
+        Self::read_frames(multiplexer, split_stream, &mut heartbeat_failed).await
     }
 
     async fn send_heartbeats(
@@ -572,7 +602,11 @@ impl TunnelClient {
                         return Err(TunnelError::Timeout("server silent past timeout".into()));
                     }
                 }
-                Ok(e) = &mut *heartbeat_failed => return Err(e),
+                failed = &mut *heartbeat_failed => {
+                    return Err(failed.unwrap_or_else(|_| {
+                        TunnelError::Protocol("heartbeat task ended".into())
+                    }));
+                }
                 result = split_stream.next() => {
                     if matches!(result, Some(Ok(_))) {
                         last_frame = tokio::time::Instant::now();
@@ -722,6 +756,15 @@ mod tests {
                 "a busy loop must not read as a silent server"
             );
             run.abort();
+            // Dropping the session future stops its heartbeats too.
+            let _ = run.await;
+            let after = beats.load(std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            assert_eq!(
+                beats.load(std::sync::atomic::Ordering::Relaxed),
+                after,
+                "heartbeats must stop with the session"
+            );
             acks.abort();
         }
     }
