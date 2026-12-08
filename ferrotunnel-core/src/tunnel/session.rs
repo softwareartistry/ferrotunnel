@@ -65,6 +65,26 @@ impl Session {
     }
 }
 
+/// Handshake capability naming the agent process: `instance:<id>`.
+pub const INSTANCE_CAPABILITY: &str = "instance:";
+
+fn instance(session: &Session) -> Option<&str> {
+    session
+        .capabilities
+        .iter()
+        .find_map(|c| c.strip_prefix(INSTANCE_CAPABILITY))
+}
+
+/// Whether `new` may take over `old`'s tunnel id: `old` is already gone, or `new`
+/// is the same agent instance reconnecting with the same token. The token is
+/// server-wide, so it alone can't tell a reconnect from a second agent.
+fn same_owner(old: Option<&Session>, new: &Session) -> bool {
+    old.is_none_or(|old| {
+        crate::auth::constant_time_eq(old.token.as_bytes(), new.token.as_bytes())
+            && instance(old).is_some_and(|id| instance(new) == Some(id))
+    })
+}
+
 /// Error type for session store operations
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum SessionStoreError {
@@ -116,6 +136,36 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Add a session, taking over its `tunnel_id` from an existing session of the
+    /// same agent instance (the agent reconnecting before the server saw its old
+    /// connection end). Returns the displaced session so the caller can close it.
+    /// Any other agent is refused: [`SessionStoreError::TunnelIdAlreadyExists`].
+    pub fn add_or_take_over(&self, session: Session) -> Result<Option<Session>, SessionStoreError> {
+        let session_id = session.id;
+        let old = match self.tunnel_index.entry(session.tunnel_id.clone()) {
+            Entry::Occupied(mut entry) => {
+                let old_id = *entry.get();
+                if old_id == session_id {
+                    None
+                } else {
+                    if !same_owner(self.sessions.get(&old_id).as_deref(), &session) {
+                        return Err(SessionStoreError::TunnelIdAlreadyExists(
+                            entry.key().clone(),
+                        ));
+                    }
+                    entry.insert(session_id);
+                    self.sessions.remove(&old_id).map(|(_, s)| s)
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(session_id);
+                None
+            }
+        };
+        self.sessions.insert(session_id, session);
+        Ok(old)
+    }
+
     /// Add or replace a session, removing any existing session with the same `tunnel_id`.
     /// Use this for explicit session replacement (e.g., reconnection).
     pub fn add_or_replace(&self, session: Session) {
@@ -155,7 +205,9 @@ impl SessionStore {
     /// Remove a session
     pub fn remove(&self, id: &Uuid) -> Option<Session> {
         if let Some((_, session)) = self.sessions.remove(id) {
-            self.tunnel_index.remove(&session.tunnel_id);
+            // Only if it still points here: a newer session may own the id now.
+            self.tunnel_index
+                .remove_if(&session.tunnel_id, |_, owner| owner == id);
             Some(session)
         } else {
             None
@@ -267,6 +319,35 @@ impl ShardedSessionStore {
         Ok(())
     }
 
+    /// See [`SessionStore::add_or_take_over`].
+    pub fn add_or_take_over(&self, session: Session) -> Result<Option<Session>, SessionStoreError> {
+        let session_id = session.id;
+        let idx = shard_index(&session.tunnel_id, self.n_shards);
+        let (tunnel_index, sessions) = &self.shards[idx];
+        let old = match tunnel_index.entry(session.tunnel_id.clone()) {
+            Entry::Occupied(mut entry) => {
+                let old_id = *entry.get();
+                if old_id == session_id {
+                    None
+                } else {
+                    if !same_owner(sessions.get(&old_id).as_deref(), &session) {
+                        return Err(SessionStoreError::TunnelIdAlreadyExists(
+                            entry.key().clone(),
+                        ));
+                    }
+                    entry.insert(session_id);
+                    sessions.remove(&old_id).map(|(_, s)| s)
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(session_id);
+                None
+            }
+        };
+        sessions.insert(session_id, session);
+        Ok(old)
+    }
+
     /// Add or replace a session, removing any existing session with the same `tunnel_id`.
     pub fn add_or_replace(&self, session: Session) {
         let tunnel_id = session.tunnel_id.clone();
@@ -318,7 +399,7 @@ impl ShardedSessionStore {
     pub fn remove(&self, id: &Uuid) -> Option<Session> {
         for (tunnel_index, sessions) in &*self.shards {
             if let Some((_, session)) = sessions.remove(id) {
-                tunnel_index.remove(&session.tunnel_id);
+                tunnel_index.remove_if(&session.tunnel_id, |_, owner| owner == id);
                 return Some(session);
             }
         }
@@ -393,6 +474,12 @@ impl SessionStoreBackend {
         match self {
             SessionStoreBackend::Default(s) => s.add(session),
             SessionStoreBackend::Sharded(s) => s.add(session),
+        }
+    }
+    pub fn add_or_take_over(&self, session: Session) -> Result<Option<Session>, SessionStoreError> {
+        match self {
+            SessionStoreBackend::Default(s) => s.add_or_take_over(session),
+            SessionStoreBackend::Sharded(s) => s.add_or_take_over(session),
         }
     }
     pub fn add_or_replace(&self, session: Session) {
@@ -544,6 +631,69 @@ mod tests {
         assert!(store.get(&id1).is_none());
         assert!(store.get(&id2).is_some());
         assert!(store.get_by_tunnel_id("my-tunnel").is_some());
+    }
+
+    fn take_over_cases(backend: &SessionStoreBackend) {
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let session = |id, token: &str, inst: Option<&str>| {
+            let caps = inst
+                .map(|i| format!("{INSTANCE_CAPABILITY}{i}"))
+                .into_iter()
+                .collect();
+            Session::new(id, "t".into(), addr, token.into(), caps, None)
+        };
+        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+        let refused = |s| {
+            matches!(
+                backend.add_or_take_over(s),
+                Err(SessionStoreError::TunnelIdAlreadyExists(_))
+            )
+        };
+
+        assert!(backend
+            .add_or_take_over(session(old, "tok", Some("a")))
+            .unwrap()
+            .is_none());
+        // Another agent (other or no instance, or other token): refused.
+        assert!(refused(session(Uuid::new_v4(), "tok", Some("b"))));
+        assert!(refused(session(Uuid::new_v4(), "tok", None)));
+        assert!(refused(session(Uuid::new_v4(), "nope", Some("a"))));
+        // The same agent reconnecting takes the id and gets the old session back.
+        let displaced = backend
+            .add_or_take_over(session(new, "tok", Some("a")))
+            .unwrap();
+        assert_eq!(displaced.map(|s| s.id), Some(old));
+        assert_eq!(backend.get_by_tunnel_id("t").map(|s| s.id), Some(new));
+        // The old session's late cleanup must not unroute the new one.
+        assert!(backend.remove(&old).is_none());
+        assert_eq!(backend.get_by_tunnel_id("t").map(|s| s.id), Some(new));
+        assert_eq!(backend.count(), 1);
+    }
+
+    #[test]
+    fn only_the_same_agent_takes_over_a_live_tunnel_id() {
+        take_over_cases(&SessionStoreBackend::Default(SessionStore::new()));
+        take_over_cases(&SessionStoreBackend::Sharded(
+            ShardedSessionStore::with_shards(4),
+        ));
+    }
+
+    #[test]
+    fn remove_keeps_index_owned_by_another_session() {
+        let store = SessionStore::new();
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        store
+            .add(Session::new(a, "t".into(), addr, "k".into(), vec![], None))
+            .unwrap();
+        store.add_or_replace(Session::new(b, "t".into(), addr, "k".into(), vec![], None));
+        // `a` is gone from sessions already; re-insert a stale copy to hit the guard.
+        store.sessions.insert(
+            a,
+            Session::new(a, "t".into(), addr, "k".into(), vec![], None),
+        );
+        store.remove(&a);
+        assert_eq!(store.get_by_tunnel_id("t").map(|s| s.id), Some(b));
     }
 
     #[test]

@@ -1,8 +1,10 @@
 use crate::auth::{constant_time_eq, validate_token_format};
 use crate::rate_limit::SessionRateLimiter;
 use crate::resource_limits::{ServerResourceLimits, SessionPermit};
-use crate::stream::{AnyMultiplexer, Multiplexer, PrioritizedFrame};
-use crate::transport::batched_sender::run_batched_sender;
+use crate::stream::{
+    AnyMultiplexer, Multiplexer, PrioritizedFrame, CONTROL_LANE_CAPACITY, DATA_LANE_CAPACITY,
+};
+use crate::transport::batched_sender::{run_batched_sender_with_control, ControlLane};
 use crate::transport::{self, BoxedStream, TransportConfig};
 use crate::tunnel::accept_backoff::{is_transient_accept_error, AcceptBackoff};
 use crate::tunnel::common::{clamp_u128_to_u64, read_initial_handshake_frame};
@@ -331,12 +333,25 @@ impl TunnelServer {
                     stream.read_buffer_mut().extend_from_slice(&parts.read_buf);
                 }
 
-                let (frame_tx, frame_rx) = bounded_async::<PrioritizedFrame>(1024);
+                let (frame_tx, frame_rx) = bounded_async::<PrioritizedFrame>(DATA_LANE_CAPACITY);
+                let (ctrl_tx, ctrl_rx) = bounded_async::<PrioritizedFrame>(CONTROL_LANE_CAPACITY);
 
                 // Spawn batched sender task for vectored I/O performance
-                tokio::spawn(run_batched_sender(frame_rx, write_half, parts.codec));
+                let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+                let lane = ControlLane {
+                    rx: ctrl_rx,
+                    wake: wake.clone(),
+                };
+                let sender = tokio::spawn(run_batched_sender_with_control(
+                    Some(lane),
+                    frame_rx,
+                    write_half,
+                    parts.codec,
+                ));
 
                 let (multiplexer, new_stream_rx) = Multiplexer::new(frame_tx, false);
+                let multiplexer =
+                    multiplexer.with_control_lane(ctrl_tx, wake, sender.abort_handle());
 
                 // Log unexpected streams from client (for now)
                 tokio::spawn(async move {
@@ -365,7 +380,24 @@ impl TunnelServer {
                 );
                 session.rate_limiter = rate_limiter;
 
-                if let Err(e) = sessions.add(session) {
+                // A reconnect with the same token replaces a session the server
+                // still holds (its agent gave up before we saw the old socket end).
+                let registered = sessions.add_or_take_over(session);
+                if let Ok(Some(old)) = &registered {
+                    warn!(
+                        tunnel_id = %tunnel_id,
+                        old_session = %old.id,
+                        old_addr = %old.client_addr,
+                        new_addr = %addr,
+                        last_frame_secs = old.last_heartbeat.elapsed().as_secs(),
+                        "Reconnect replaced the tunnel's previous session"
+                    );
+                    if let Some(AnyMultiplexer::Tcp(old_mux)) = &old.multiplexer {
+                        old_mux.close_all_streams();
+                        old_mux.close_wire();
+                    }
+                }
+                if let Err(e) = registered {
                     warn!("Failed to register session: {}", e);
                     multiplexer
                         .send_frame(Frame::HandshakeAck {
@@ -381,24 +413,30 @@ impl TunnelServer {
                 }
 
                 info!("Session established: {}", session_id);
-                multiplexer
+                let acked = multiplexer
                     .send_frame(Frame::HandshakeAck {
                         status: HandshakeStatus::Success,
                         session_id,
                         version: negotiated_version,
                         server_capabilities: vec!["basic".to_string()],
                     })
-                    .await?;
+                    .await;
 
                 // Enter message loop
-                // Every exit, not just a clean EOF: a session whose read loop has
-                // ended can't serve requests, so stop routing to it and fail its streams.
+                // Every exit, not just a clean EOF (a failed ack included): a session
+                // whose read loop has ended can't serve requests, so stop routing to
+                // it and fail its streams.
                 let streams = multiplexer.clone();
                 let store = sessions.clone();
-                let result =
-                    Self::process_messages(stream, session_id, sessions, multiplexer).await;
+                let result = match acked {
+                    Ok(()) => {
+                        Self::process_messages(stream, session_id, sessions, multiplexer).await
+                    }
+                    Err(e) => Err(e),
+                };
                 store.remove(&session_id);
                 streams.close_all_streams();
+                streams.close_wire();
                 result?;
             }
             _ => {
@@ -407,6 +445,26 @@ impl TunnelServer {
         }
 
         Ok(())
+    }
+
+    /// The agent's next frame, or an error once the session is replaced or
+    /// closed, so a replaced session stops at once and releases its socket.
+    async fn next_agent_frame(
+        stream: &mut tokio_util::codec::FramedRead<tokio::io::ReadHalf<BoxedStream>, TunnelCodec>,
+        multiplexer: &Multiplexer,
+    ) -> Result<
+        std::result::Result<
+            Option<std::result::Result<Frame, std::io::Error>>,
+            tokio::time::error::Elapsed,
+        >,
+    > {
+        tokio::select! {
+            biased;
+            () = multiplexer.closed() => {
+                Err(TunnelError::Protocol("session replaced or closed".into()))
+            }
+            next = timeout(SESSION_TIMEOUT, stream.next()) => Ok(next),
+        }
     }
 
     async fn process_messages(
@@ -421,7 +479,7 @@ impl TunnelServer {
             let decode_start = Instant::now();
             // Bounded: a half-open connection never yields EOF or an error, and the
             // caller can only fail this session's streams once the loop ends.
-            let Ok(result) = timeout(SESSION_TIMEOUT, stream.next()).await else {
+            let Ok(result) = Self::next_agent_frame(&mut stream, &multiplexer).await? else {
                 warn!(session_id = %session_id, "No frames from agent within {:?}; ending session", SESSION_TIMEOUT);
                 return Err(TunnelError::Timeout(
                     "agent silent past session timeout".into(),
@@ -461,12 +519,16 @@ impl TunnelServer {
                             "Stream-open rate limit exceeded; denying stream"
                         );
                         // Signal denial to the client so it does not wait indefinitely.
-                        let _ = multiplexer
-                            .send_frame(Frame::CloseStream {
+                        // Bounded: a close rides the data lane, which has no deadline,
+                        // and this loop must keep reading.
+                        let _ = timeout(
+                            Duration::from_secs(5),
+                            multiplexer.send_frame(Frame::CloseStream {
                                 stream_id,
                                 reason: CloseReason::Error("rate limited".into()),
-                            })
-                            .await;
+                            }),
+                        )
+                        .await;
                         continue;
                     }
                     Frame::Data { data, .. } if limiter.check_data(data.len()).is_err() => {

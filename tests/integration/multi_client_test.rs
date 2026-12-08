@@ -101,3 +101,56 @@ async fn test_client_reconnect() {
     let _ = client2.shutdown().await;
     let _ = server.shutdown().await;
 }
+
+/// A second agent can't take a live tunnel id (TunnelIdTaken, as before), but
+/// the same agent instance reconnecting while the server still holds its old
+/// session takes it over at once, and the old session is closed.
+#[tokio::test]
+async fn only_the_same_agent_takes_over_a_live_tunnel_id() {
+    use ferrotunnel_core::TunnelClient;
+
+    let config = TestConfig::default();
+    let mut server = start_test_server(&config).await;
+    let agent = |instance: &str| {
+        let mut client =
+            TunnelClient::new(config.server_addr.to_string(), config.token.to_string())
+                .with_tunnel_id("site-1")
+                .with_instance_id(instance);
+        let (up_tx, up_rx) = tokio::sync::oneshot::channel();
+        let run = tokio::spawn(async move {
+            client
+                .connect_and_run_with_callback(
+                    |_| async {},
+                    move |_| {
+                        let _ = up_tx.send(());
+                    },
+                )
+                .await
+        });
+        (run, up_rx)
+    };
+    let wait = Duration::from_secs(5);
+
+    let (old, old_up) = agent("a");
+    tokio::time::timeout(wait, old_up).await.unwrap().unwrap();
+
+    let (other, _) = agent("b");
+    let refused = tokio::time::timeout(wait, other).await.unwrap().unwrap();
+    assert!(refused.is_err(), "another agent must not take a live id");
+    assert!(!old.is_finished(), "the owner keeps its session");
+
+    let (new, new_up) = agent("a");
+    tokio::time::timeout(wait, new_up)
+        .await
+        .unwrap()
+        .expect("the same agent reconnecting takes over");
+    tokio::time::timeout(wait, old)
+        .await
+        .expect("the replaced session must end")
+        .unwrap()
+        .ok();
+    assert!(!new.is_finished());
+
+    new.abort();
+    let _ = server.shutdown().await;
+}

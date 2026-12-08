@@ -14,6 +14,7 @@ mod plugin_test;
 mod probe_test;
 #[cfg(feature = "quic")]
 mod quic_test;
+mod soak_backpressure;
 mod tcp_test;
 mod tls_test;
 mod tunnel_test;

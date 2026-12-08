@@ -364,6 +364,7 @@ async fn handle_request(
     };
 
     // 4. Handshake and Send Request (with timeout)
+    let req_path = forward_req.uri().path().to_owned();
     let io = TokioIo::new(stream);
 
     // gRPC: forward over HTTP/2, preserving trailers (grpc-status, grpc-message)
@@ -433,7 +434,9 @@ async fn handle_request(
         return Ok(with_alt_svc_header(
             Response::from_parts(
                 parts,
-                TimeoutBody::new(body, config.response_timeout).boxed(),
+                TimeoutBody::new(body, config.response_timeout)
+                    .logged(&tunnel_id, &req_path)
+                    .boxed(),
             ),
             &config,
         ));
@@ -557,7 +560,9 @@ async fn handle_request(
         // Headers are already flushed on the streaming path, so a stalled
         // upstream aborts the body mid-stream via the per-frame timeout
         // (mirrors H3 send_streaming_response). See RESPONSE_BODY_TIMEOUT_STATUS.
-        let streaming_body = TimeoutBody::new(body, config.response_timeout).boxed();
+        let streaming_body = TimeoutBody::new(body, config.response_timeout)
+            .logged(&tunnel_id, &req_path)
+            .boxed();
         return Ok(with_alt_svc_header(
             Response::from_parts(parts, streaming_body),
             &config,
@@ -751,6 +756,9 @@ struct TimeoutBody<B> {
     inner: B,
     timeout: Duration,
     sleep: Pin<Box<tokio::time::Sleep>>,
+    /// Tunnel and request path to name when the body fails mid-stream.
+    label: Option<(String, String)>,
+    bytes: u64,
 }
 
 impl<B> TimeoutBody<B> {
@@ -759,6 +767,25 @@ impl<B> TimeoutBody<B> {
             inner,
             timeout,
             sleep: Box::pin(tokio::time::sleep(timeout)),
+            label: None,
+            bytes: 0,
+        }
+    }
+
+    /// Log a mid-stream failure: the client only sees a stream reset.
+    fn logged(mut self, tunnel_id: &str, path: &str) -> Self {
+        self.label = Some((tunnel_id.to_owned(), path.to_owned()));
+        self
+    }
+
+    fn log_failure(&self, cause: &dyn std::fmt::Display) {
+        if let Some((tunnel_id, path)) = &self.label {
+            warn!(
+                tunnel_id = %tunnel_id,
+                path = %path,
+                bytes_sent = self.bytes,
+                "Response body failed mid-stream, client gets a reset: {cause}"
+            );
         }
     }
 }
@@ -781,12 +808,22 @@ where
                 this.sleep
                     .as_mut()
                     .reset(tokio::time::Instant::now() + this.timeout);
+                if let Some(data) = frame.data_ref() {
+                    this.bytes += data.len() as u64;
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
+            Poll::Ready(Some(Err(e))) => {
+                let e: BoxError = e.into();
+                this.log_failure(&e);
+                Poll::Ready(Some(Err(e)))
+            }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => match this.sleep.as_mut().poll(cx) {
-                Poll::Ready(()) => Poll::Ready(Some(Err(Box::new(ResponseBodyTimeout)))),
+                Poll::Ready(()) => {
+                    this.log_failure(&ResponseBodyTimeout);
+                    Poll::Ready(Some(Err(Box::new(ResponseBodyTimeout))))
+                }
                 Poll::Pending => Poll::Pending,
             },
         }
